@@ -1,0 +1,56 @@
+// Declarando o cabeçalho da função
+double calcNTU(double volt);
+
+// =================================================================
+// --- Variáveis Globais ---
+double NTU = 0.0;
+
+// =================================================================
+// --- Configurações Iniciais ---
+void setup()
+{
+  Serial.begin(115200);
+}
+
+// =================================================================
+// --- Loop Infinito ---
+void loop()
+{
+  int sensorValue = analogRead(34);
+  
+  // ESP32: Resolução de 12 bits (0 a 4095) e leitura até 3.3V
+  // Arduino UNO/Nano: Troque para (5.0 / 1023.0)
+  float voltage = sensorValue * (3.3 / 4095.0);
+
+  NTU = calcNTU(voltage);
+
+  Serial.print(voltage);
+  Serial.print(" V | ");
+  Serial.print(NTU);
+  Serial.println(" NTU");
+
+  delay(741);
+}
+
+// =================================================================
+// --- Conversão de Tensão para Turbidez (NTU) ---
+// Formula: NTU = -1120.4 * volt^2 + 5742.3 * volt - 4352.9
+// =================================================================
+double calcNTU(double volt)
+{
+  // Ajuste estes dois valores observando o Serial Monitor:
+  double voltLimpa = 3.3; // Tensão lida na ÁGUA DESTILADA (Maior tensão)
+  double voltTurva = 0.0; // Tensão lida na ÁGUA COM AMIDO (Menor tensão)
+
+  // Mapeamento proporcional invertido:
+  // Tensão perto de voltLimpa  -> 0 NTU
+  // Tensão perto de voltTurva  -> NTU alto (ex: 1000 NTU)
+  double ntuVal = (voltLimpa - volt) * (4095.0 / (voltLimpa - voltTurva));
+
+  // Trava para manter no intervalo válido [0, 1000]
+  if (ntuVal < 0) ntuVal = 0;
+  if (ntuVal > 4095) ntuVal = 4095;
+
+  return ntuVal;
+}
+
