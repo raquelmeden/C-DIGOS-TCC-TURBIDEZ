@@ -1,0 +1,358 @@
+let graficoTurbidez = null;
+let graficoSensor = null;
+let leiturasAtuais = [];
+let carregando = false;
+
+const elemento = (id) => document.getElementById(id);
+
+function formatarNumero(valor) {
+    if (valor === null || valor === undefined) return '--';
+
+    const numero = Number(valor);
+
+    return Number.isFinite(numero)
+        ? numero.toLocaleString('pt-BR', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        })
+        : '--';
+}
+
+function formatarData(valor) {
+    if (!valor) return '--';
+
+    const [data] = valor.split(' ');
+    const [ano, mes, dia] = data.split('-');
+
+    return `dia/{mes}/${ano}`;
+}
+
+function formatarHora(valor) {
+    if (!valor) return '--';
+    return valor.split(' ')[1] || '--';
+}
+
+function formatarDataHora(valor) {
+    return `${formatarData(valor)} ${formatarHora(valor)}`;
+}
+
+function adicionarCelula(tr, valor) {
+    const td = document.createElement('td');
+    td.textContent = valor ?? '--';
+    tr.appendChild(td);
+}
+
+function mostrarMensagemTabela(id, mensagem, colunas) {
+    const tbody = elemento(id);
+    tbody.replaceChildren();
+
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+
+    td.colSpan = colunas;
+    td.textContent = mensagem;
+
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+}
+
+async function verificarSessao() {
+    try {
+        const resposta = await fetch('api/sessao.php', {
+            cache: 'no-store',
+            credentials: 'same-origin'
+        });
+
+        if (!resposta.ok) {
+            window.location.replace('index.html');
+            return false;
+        }
+
+        const dados = await resposta.json();
+
+        if (!dados.autenticado) {
+            window.location.replace('index.html');
+            return false;
+        }
+
+        elemento('nomeUsuario').textContent =
+            dados.nome || 'Usuário';
+
+        return true;
+
+    } catch (erro) {
+        window.location.replace('index.html');
+        return false;
+    }
+}
+
+function atualizarCards(dados) {
+    const ultima = dados.leituras[0];
+
+    elemento('ultimaTurbidez').textContent = ultima
+        ? formatarNumero(ultima.turbidez_NTU)
+        : '--';
+
+    elemento('ultimoSensor').textContent = ultima
+        ? formatarNumero(ultima.valor_sensor)
+        : '--';
+
+    elemento('ultimaAnalise').textContent = ultima
+        ? formatarDataHora(ultima.data_hora)
+        : '--';
+
+    elemento('totalDispositivos').textContent =
+        dados.dispositivos.length;
+}
+
+function atualizarTabela() {
+    const pesquisa = elemento('pesquisa').value.toLowerCase();
+
+    const filtradas = leiturasAtuais.filter((leitura) => {
+        const texto = [
+            leitura.id_leitura,
+            leitura.data_hora,
+            leitura.dispositivo,
+            leitura.valor_sensor,
+            leitura.turbidez_NTU
+        ].join(' ').toLowerCase();
+
+        return texto.includes(pesquisa);
+    });
+
+    const tbody = elemento('tabelaLeituras');
+    tbody.replaceChildren();
+
+    if (filtradas.length === 0) {
+        mostrarMensagemTabela(
+            'tabelaLeituras',
+            'Nenhuma análise encontrada.',
+            6
+        );
+        return;
+    }
+
+    const fragmento = document.createDocumentFragment();
+
+    filtradas.forEach((leitura) => {
+        const tr = document.createElement('tr');
+
+        adicionarCelula(tr, leitura.id_leitura);
+        adicionarCelula(tr, formatarData(leitura.data_hora));
+        adicionarCelula(tr, formatarHora(leitura.data_hora));
+
+        adicionarCelula(
+            tr,
+            leitura.dispositivo ||
+            `Dispositivo ${leitura.id_dispositivo}`
+        );
+
+        adicionarCelula(tr, formatarNumero(leitura.valor_sensor));
+        adicionarCelula(tr, formatarNumero(leitura.turbidez_NTU));
+
+        fragmento.appendChild(tr);
+    });
+
+    tbody.appendChild(fragmento);
+}
+
+function atualizarAlertas(alertas) {
+    const tbody = elemento('tabelaAlertas');
+    tbody.replaceChildren();
+
+    if (alertas.length === 0) {
+        mostrarMensagemTabela(
+            'tabelaAlertas',
+            'Nenhum alerta registrado.',
+            4
+        );
+        return;
+    }
+
+    const fragmento = document.createDocumentFragment();
+
+    alertas.forEach((alerta) => {
+        const tr = document.createElement('tr');
+
+        adicionarCelula(tr, alerta.id_alerta);
+        adicionarCelula(tr, formatarDataHora(alerta.data_hora));
+        adicionarCelula(tr, alerta.tipo_alerta);
+        adicionarCelula(tr, alerta.status_alerta);
+
+        fragmento.appendChild(tr);
+    });
+
+    tbody.appendChild(fragmento);
+}
+
+function criarGrafico(id, titulo, cor) {
+    return new Chart(elemento(id), {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: [{
+                label: titulo,
+                data: [],
+                borderColor: cor,
+                backgroundColor: 'rgba(18, 84, 197, 0.08)',
+                borderWidth: 3,
+                tension: 0.3,
+                pointRadius: 3,
+                fill: true,
+                spanGaps: false
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            plugins: {
+                legend: {
+                    position: 'bottom'
+                }
+            },
+            scales: {
+                y: {
+                    beginAtZero: true
+                },
+                x: {
+                    ticks: {
+                        maxTicksLimit: 7
+                    }
+                }
+            }
+        }
+    });
+}
+
+function atualizarGraficos() {
+    const historico = leiturasAtuais.slice(0, 30).reverse();
+
+    const rotulos = historico.map((leitura) =>
+        formatarDataHora(leitura.data_hora)
+    );
+
+    graficoTurbidez.data.labels = rotulos;
+    graficoTurbidez.data.datasets[0].data =
+        historico.map((l) => Number(l.turbidez_NTU));
+
+    graficoSensor.data.labels = rotulos;
+    graficoSensor.data.datasets[0].data =
+        historico.map((l) => Number(l.valor_sensor));
+
+    graficoTurbidez.update('none');
+    graficoSensor.update('none');
+}
+
+async function carregarDados() {
+    if (carregando) return;
+
+    carregando = true;
+
+    try {
+        const resposta = await fetch('api/dados.php', {
+            cache: 'no-store',
+            credentials: 'same-origin'
+        });
+
+        if (resposta.status === 401) {
+            window.location.replace('index.html');
+            return;
+        }
+
+        if (!resposta.ok) {
+            throw new Error('Falha na consulta ao banco');
+        }
+
+        const dados = await resposta.json();
+
+        if (
+            !Array.isArray(dados.leituras) ||
+            !Array.isArray(dados.dispositivos) ||
+            !Array.isArray(dados.alertas)
+        ) {
+            throw new Error('Resposta inválida da API');
+        }
+
+        leiturasAtuais = dados.leituras;
+
+        atualizarCards(dados);
+        atualizarTabela();
+        atualizarAlertas(dados.alertas);
+        atualizarGraficos();
+
+        elemento('statusConexao').textContent = '● Conectado';
+        elemento('statusConexao').classList.remove('erro');
+
+        elemento('ultimaAtualizacao').textContent =
+            'Última atualização: ' +
+            new Date().toLocaleTimeString('pt-BR');
+
+    } catch (erro) {
+        console.error(erro);
+
+        elemento('statusConexao').textContent = '● Sem conexão';
+        elemento('statusConexao').classList.add('erro');
+
+        elemento('ultimaAtualizacao').textContent =
+            'Não foi possível atualizar os dados.';
+    } finally {
+        carregando = false;
+    }
+}
+
+async function sair() {
+    try {
+        const resposta = await fetch('api/logout.php', {
+            method: 'POST',
+            credentials: 'same-origin'
+        });
+
+        if (!resposta.ok) {
+            throw new Error('Erro ao encerrar sessão');
+        }
+
+        window.location.replace('index.html');
+
+    } catch (erro) {
+        alert('Não foi possível sair. Tente novamente.');
+    }
+}
+
+async function iniciarPainel() {
+    const autenticado = await verificarSessao();
+    if (!autenticado) return;
+
+    if (typeof Chart === 'undefined') {
+        elemento('statusConexao').textContent =
+            'Biblioteca de gráficos indisponível';
+        elemento('statusConexao').classList.add('erro');
+        return;
+    }
+
+    graficoTurbidez = criarGrafico(
+        'graficoTurbidez',
+        'Turbidez (NTU)',
+        '#1254c5'
+    );
+
+    graficoSensor = criarGrafico(
+        'graficoSensor',
+        'Valor do sensor',
+        '#38a0ed'
+    );
+
+    elemento('pesquisa').addEventListener(
+        'input',
+        atualizarTabela
+    );
+
+    elemento('btnSair').addEventListener('click', sair);
+
+    await carregarDados();
+
+    setInterval(carregarDados, 2000);
+}
+
+document.addEventListener('DOMContentLoaded', iniciarPainel);
+
