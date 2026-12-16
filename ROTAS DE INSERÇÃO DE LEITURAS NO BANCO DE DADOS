@@ -1,0 +1,115 @@
+<?php
+header('Content-Type: application/json; charset=utf-8');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['sucesso' => false, 'erro' => 'Método não permitido']);
+    exit;
+}
+
+$valor_sensor = $_POST['valor_sensor'] ?? null;
+$turbidez_NTU = $_POST['turbidez_NTU'] ?? null;
+
+if (
+    $valor_sensor === null || valorsensor===''||!isnumeric(valor_sensor) ||
+    $turbidez_NTU === null || turbidezNTU===''||!isnumeric(turbidez_NTU)
+) {
+    http_response_code(400);
+    echo json_encode(['sucesso' => false, 'erro' => 'Parâmetros incompletos ou inválidos']);
+    exit;
+}
+
+$valor_sensor = (float) $valor_sensor;
+$turbidez_NTU = (float) $turbidez_NTU;
+
+try {
+    require_once __DIR__ . '/conexao.php';
+
+    $sql = "INSERT INTO `Leitura` (`valor_sensor`, `turbidez_NTU`) VALUES (?, ?)";
+    $stmt = mysqli->prepare(sql);
+    $stmt->bind_param('dd', $valor_sensor, $turbidez_NTU);
+
+    if ($stmt->execute()) {
+        echo json_encode(['sucesso' => true, 'mensagem' => 'Leitura inserida com sucesso!']);
+    } else {
+        http_response_code(500);
+        echo json_encode(['sucesso' => false, 'erro' => 'Erro ao inserir no banco.']);
+    }
+
+    $stmt->close();
+    $mysqli->close();
+
+} catch (Throwable $e) {
+    error_log($e->getMessage());
+    http_response_code(500);
+    echo json_encode(['sucesso' => false, 'erro' => 'Erro interno no servidor.']);
+}
+<?php
+header('Content-Type: application/json; charset=utf-8');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['ok' => false, 'erro' => 'Metodo nao permitido. Use POST.']);
+    exit;
+}
+
+// Mesmo apiToken definido no codigo do ESP32
+$tokenEsperado = 'ceep123';
+$tokenRecebido = $_POST['token'] ?? '';
+
+if (!hash_equals($tokenEsperado, $tokenRecebido)) {
+    http_response_code(401);
+    echo json_encode(['ok' => false, 'erro' => 'Token invalido']);
+    exit;
+}
+
+// Campos enviados pelo ESP32: voltage e ntu
+$voltage = filter_input(INPUT_POST, 'voltage', FILTER_VALIDATE_FLOAT);
+$ntu = filter_input(INPUT_POST, 'ntu', FILTER_VALIDATE_FLOAT);
+
+if ($voltage === false || $voltage === null || $ntu === false || $ntu === null) {
+    http_response_code(400);
+    echo json_encode(['ok' => false, 'erro' => 'Parametros voltage ou ntu invalidos']);
+    exit;
+}
+
+// Configuracao da conexao com o MySQL
+$host = 'localhost';
+$usuario = 'tccser26_turb_user';  
+$senha = 'turbidimetro@2026';
+$banco = 'tccser26_turbidimetro';
+
+conn=newmysqli(host, $usuario, $senha, $banco);
+if ($conn->connect_error) {
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'erro' => 'Falha na conexao com o banco de dados: ' . $conn->connect_error]);
+    exit;
+}
+
+$stmt = $conn->prepare('INSERT INTO Leitura (valor_sensor, turbidez_NTU) VALUES (?, ?)');
+if (!$stmt) {
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'erro' => 'Erro ao preparar consulta SQL: ' . $conn->error]);
+    $conn->close();
+    exit;
+}
+
+$stmt->bind_param('dd', $voltage, $ntu);
+if (!$stmt->execute()) {
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'erro' => 'Erro ao salvar no banco de dados: ' . $stmt->error]);
+    $stmt->close();
+    $conn->close();
+    exit;
+}
+
+$stmt->close();
+$conn->close();
+
+http_response_code(200);
+echo json_encode([
+    'ok' => true,
+    'mensagem' => 'Dados recebidos com sucesso',
+    'voltage' => $voltage,
+    'ntu' => $ntu
+]);
