@@ -1,0 +1,778 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WiFiManager.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Preferences.h>
+
+
+// =====================================================
+// 1. LCD 2004 I2C
+// =====================================================
+#define SDA_LCD 21
+#define SCL_LCD 22
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+
+
+// =====================================================
+// 2. PINOS
+// =====================================================
+const int PINO_SENSOR = 34;     // Saida analogica do ST-100
+const int PINO_JOYSTICK = 35;   // Saida analogica do joystick
+
+
+// =====================================================
+// 3. DOMINIO PUBLICO (HTTP / HTTPS) E WIFIMANAGER
+// =====================================================
+const char* serverUrl = "https://somarmonitoramento.online/turbidimetro/intermediario.php";
+const char* apiToken = "ceep123";
+const char* apNomeConfig = "Monitor-ST100-Config";
+const char* apSenhaConfig = "12345678"; // Minimo 8 caracteres ou deixe NULL para rede aberta
+
+
+// =====================================================
+// 4. SENSOR ST-100
+// =====================================================
+const int NUM_AMOSTRAS_SENSOR = 30;
+const float NTU_MIN = 0.0;
+const float NTU_MAX = 80.0;
+const float TENSAO_LIMPA = 1.50; // Tensao de referencia para agua limpa (0 NTU)
+const float TENSAO_TURVA = 0.20; // Tensao de referencia para turbidez maxima (80 NTU)
+
+
+float tensaoAtual = 0.0;
+float ntuAtual = 0.0;
+bool existeMedicao = false;
+
+
+float lerTensaoMediaSensor() {
+  analogRead(PINO_SENSOR);
+  delay(5);
+
+
+  uint32_t soma_mV = 0;
+  for (int i = 0; i < NUM_AMOSTRAS_SENSOR; i++) {
+    soma_mV += analogReadMilliVolts(PINO_SENSOR);
+    delay(10);
+  }
+  return (soma_mV / (float)NUM_AMOSTRAS_SENSOR) / 1000.0f;
+}
+
+
+float calcularNTU(float tensao) {
+  if (TENSAO_LIMPA == TENSAO_TURVA) return NTU_MIN;
+  if (tensao >= TENSAO_LIMPA) return NTU_MIN;
+
+
+  float resultado =
+    (TENSAO_LIMPA - tensao) *
+    ((NTU_MAX - NTU_MIN) / (TENSAO_LIMPA - TENSAO_TURVA));
+
+
+  if (resultado < NTU_MIN) resultado = NTU_MIN;
+  if (resultado > NTU_MAX) resultado = NTU_MAX;
+  return resultado;
+}
+
+
+void realizarLeituraSensor() {
+  tensaoAtual = lerTensaoMediaSensor();
+  ntuAtual = calcularNTU(tensaoAtual);
+  existeMedicao = true;
+}
+
+
+// =====================================================
+// 5. JOYSTICK - FAIXAS MEDIDAS
+// =====================================================
+const int NENHUM = 0;
+const int SW1 = 1; // Voltar
+const int SW2 = 2; // Cima
+const int SW3 = 3; // Baixo
+const int SW4 = 4; // Direita / avancar
+const int SW5 = 5; // Selecionar
+
+
+int lerJoystickADC() {
+  uint32_t soma = 0;
+  for (int i = 0; i < 7; i++) {
+    soma += analogRead(PINO_JOYSTICK);
+    delayMicroseconds(700);
+  }
+  return soma / 7;
+}
+
+
+int identificarBotao(int valor) {
+  if (valor <= 100) return SW1;
+  if (valor >= 300 && valor <= 550) return SW2;
+  if (valor >= 900 && valor <= 1200) return SW3;
+  if (valor >= 1600 && valor <= 2000) return SW4;
+  if (valor >= 2700 && valor <= 3200) return SW5;
+  return NENHUM;
+}
+
+
+int ultimoBotaoLido = NENHUM;
+int botaoConfirmado = NENHUM;
+unsigned long tempoUltimaMudanca = 0;
+const unsigned long TEMPO_ESTABILIDADE_MS = 40;
+unsigned long ultimoCliqueMs = 0;
+
+
+int detectarClique() {
+  int leitura = identificarBotao(lerJoystickADC());
+  unsigned long agora = millis();
+
+
+  if (leitura != ultimoBotaoLido) {
+    ultimoBotaoLido = leitura;
+    tempoUltimaMudanca = agora;
+  }
+
+
+  if ((agora - tempoUltimaMudanca) >= TEMPO_ESTABILIDADE_MS) {
+    if (ultimoBotaoLido == NENHUM) {
+      botaoConfirmado = NENHUM;
+    } else if (ultimoBotaoLido != botaoConfirmado) {
+      botaoConfirmado = ultimoBotaoLido;
+      return botaoConfirmado;
+    }
+  }
+
+
+  return NENHUM;
+}
+
+
+// =====================================================
+// 6. HISTORICO (VISOR) E FILA OFFLINE (FLASH / NVS)
+// =====================================================
+const int TAMANHO_HISTORICO = 10;
+float historicoTensao[TAMANHO_HISTORICO];
+float historicoNTU[TAMANHO_HISTORICO];
+int proximaPosicao = 0;
+int totalMedicoes = 0;
+int posicaoHistorico = 0;
+
+
+Preferences preferences;
+
+
+struct MedicaoPendente {
+  float voltage;
+  float ntu;
+};
+
+
+int filaQtd = 0;
+int filaInicio = 0;
+int filaFim = 0;
+unsigned long ultimaTentativaSync = 0;
+const unsigned long INTERVALO_SYNC_MS = 8000; // 8s entre envios pendentes
+
+
+void salvarEstadoFila() {
+  preferences.putInt("qtd", filaQtd);
+  preferences.putInt("inicio", filaInicio);
+  preferences.putInt("fim", filaFim);
+}
+
+
+void carregarEstadoFila() {
+  filaQtd = preferences.getInt("qtd", 0);
+  filaInicio = preferences.getInt("inicio", 0);
+  filaFim = preferences.getInt("fim", 0);
+
+
+  // Preenche o historico visual do LCD com o que estava salvo na Flash
+  for (int i = 0; i < filaQtd; i++) {
+    int idx = (filaInicio + i) % TAMANHO_HISTORICO;
+    String chave = "med_" + String(idx);
+    MedicaoPendente item;
+    if (preferences.getBytes(chave.c_str(), &item, sizeof(MedicaoPendente)) > 0) {
+      historicoTensao[proximaPosicao] = item.voltage;
+      historicoNTU[proximaPosicao] = item.ntu;
+      proximaPosicao = (proximaPosicao + 1) % TAMANHO_HISTORICO;
+      if (totalMedicoes < TAMANHO_HISTORICO) totalMedicoes++;
+    }
+  }
+}
+
+
+void enfileirarParaEnvio(float voltage, float ntu) {
+  MedicaoPendente nova = {voltage, ntu};
+  String chave = "med_" + String(filaFim);
+  preferences.putBytes(chave.c_str(), &nova, sizeof(MedicaoPendente));
+
+
+  filaFim = (filaFim + 1) % TAMANHO_HISTORICO;
+  if (filaQtd < TAMANHO_HISTORICO) {
+    filaQtd++;
+  } else {
+    // Sobrescreve a mais antiga se passar de 10 pendentes
+    filaInicio = (filaInicio + 1) % TAMANHO_HISTORICO;
+  }
+  salvarEstadoFila();
+  Serial.print("Medicao salva na fila offline. Pendentes: ");
+  Serial.println(filaQtd);
+}
+
+
+void salvarHistorico(float tensao, float ntu) {
+  historicoTensao[proximaPosicao] = tensao;
+  historicoNTU[proximaPosicao] = ntu;
+  proximaPosicao = (proximaPosicao + 1) % TAMANHO_HISTORICO;
+  if (totalMedicoes < TAMANHO_HISTORICO) totalMedicoes++;
+  posicaoHistorico = 0;
+}
+
+
+// =====================================================
+// 7. LCD - FUNCOES DE EXIBICAO
+// =====================================================
+void escreverLinha(int linha, String texto) {
+  if (texto.length() > 20) texto = texto.substring(0, 20);
+  while (texto.length() < 20) texto += ' ';
+  lcd.setCursor(0, linha);
+  lcd.print(texto);
+}
+
+
+enum Tela {
+  TELA_INICIAL,
+  TELA_MENU,
+  TELA_RESULTADO,
+  TELA_HISTORICO,
+  TELA_WIFI,
+  TELA_INFO
+};
+
+
+Tela telaAtual = TELA_INICIAL;
+int opcaoMenu = 0;
+const int TOTAL_OPCOES = 4;
+const char* opcoes[TOTAL_OPCOES] = {
+  "Realizar medicao",
+  "Historico",
+  "Conexao Wi-Fi",
+  "Informacoes"
+};
+
+
+void mostrarTelaInicial() {
+  lcd.clear();
+  escreverLinha(0, "MONITOR ST-100");
+  if (existeMedicao) {
+    escreverLinha(1, "Tensao: " + String(tensaoAtual, 3) + " V");
+    escreverLinha(2, "Turbidez: " + String(ntuAtual, 2) + " NTU");
+  } else {
+    escreverLinha(1, "Aguardando medicao");
+    escreverLinha(2, "Nenhum dado coletado");
+  }
+
+
+  if (filaQtd > 0) {
+    escreverLinha(3, "Pendentes: " + String(filaQtd) + " (Menu)");
+  } else {
+    escreverLinha(3, "SW4/SW5: Menu");
+  }
+}
+
+
+void mostrarMenu() {
+  lcd.clear();
+  escreverLinha(0, "MENU PRINCIPAL");
+  for (int i = 0; i < 3; i++) {
+    int indice = (opcaoMenu + i) % TOTAL_OPCOES;
+    String linha = (i == 0 ? "> " : "  ");
+    linha += opcoes[indice];
+    escreverLinha(i + 1, linha);
+  }
+}
+
+
+void mostrarResultado(bool enviado) {
+  lcd.clear();
+  escreverLinha(0, "RESULTADO MEDICAO");
+  escreverLinha(1, "Tensao: " + String(tensaoAtual, 3) + " V");
+  escreverLinha(2, "NTU: " + String(ntuAtual, 2));
+  if (enviado) {
+    escreverLinha(3, "API: ENVIADO");
+  } else {
+    escreverLinha(3, "OFFLINE (Fila: " + String(filaQtd) + ")");
+  }
+}
+
+
+void mostrarHistorico() {
+  lcd.clear();
+  escreverLinha(0, "HISTORICO");
+  if (totalMedicoes == 0) {
+    escreverLinha(1, "Nenhuma medicao");
+    escreverLinha(2, "registrada");
+    escreverLinha(3, "SW1: Voltar");
+    return;
+  }
+
+
+  int indice = (proximaPosicao - 1 - posicaoHistorico +
+                TAMANHO_HISTORICO) % TAMANHO_HISTORICO;
+
+
+  escreverLinha(1, "Medicao " + String(posicaoHistorico + 1) +
+                    "/" + String(totalMedicoes));
+  escreverLinha(2, "Tensao: " +
+                    String(historicoTensao[indice], 3) + " V");
+  escreverLinha(3, "NTU: " + String(historicoNTU[indice], 2));
+}
+
+
+void mostrarWiFi() {
+  lcd.clear();
+  escreverLinha(0, "CONEXAO WI-FI");
+  if (WiFi.status() == WL_CONNECTED) {
+    escreverLinha(1, "Status: CONECTADO");
+    escreverLinha(2, WiFi.localIP().toString());
+  } else {
+    escreverLinha(1, "Status: DESCONECT.");
+    escreverLinha(2, "Fila pendente: " + String(filaQtd));
+  }
+  escreverLinha(3, "SW4/SW5: Config/Recon");
+}
+
+
+void mostrarInformacoes() {
+  lcd.clear();
+  escreverLinha(0, "INFORMACOES");
+  escreverLinha(1, "Sensor: ST-100");
+  escreverLinha(2, "Controlador: ESP32");
+  escreverLinha(3, "Pendentes API: " + String(filaQtd));
+}
+
+
+// =====================================================
+// 8. WI-FI COM WIFIMANAGER (OTIMIZADO)
+// =====================================================
+bool conectarWiFi(unsigned long timeoutPortalSeg = 60, bool forcarPortal = false) {
+  if (!forcarPortal && WiFi.status() == WL_CONNECTED) {
+    return true;
+  }
+
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+
+
+  WiFiManager wm;
+  wm.setConnectTimeout(10);
+  wm.setConfigPortalTimeout(timeoutPortalSeg);
+  wm.setRemoveDuplicateAPs(true);
+  wm.setBreakAfterConfig(true);
+
+
+  lcd.clear();
+  escreverLinha(0, "WI-FI / WIFIMANAGER");
+  escreverLinha(1, forcarPortal ? "Abrindo portal..." : "Conectando rede...");
+  escreverLinha(2, apNomeConfig);
+  escreverLinha(3, "192.168.4.1");
+
+
+  bool conectado = false;
+
+
+  if (forcarPortal) {
+    if (apSenhaConfig != nullptr && strlen(apSenhaConfig) >= 8) {
+      conectado = wm.startConfigPortal(apNomeConfig, apSenhaConfig);
+    } else {
+      conectado = wm.startConfigPortal(apNomeConfig);
+    }
+  } else {
+    if (apSenhaConfig != nullptr && strlen(apSenhaConfig) >= 8) {
+      conectado = wm.autoConnect(apNomeConfig, apSenhaConfig);
+    } else {
+      conectado = wm.autoConnect(apNomeConfig);
+    }
+  }
+
+
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  lcd.backlight();
+
+
+  if (conectado && WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi conectado. IP: ");
+    Serial.println(WiFi.localIP());
+    return true;
+  }
+
+
+  Serial.println("Falha na conexao Wi-Fi ou portal encerrado.");
+  return false;
+}
+
+
+// =====================================================
+// 9. ENVIO PARA DOMINIO PUBLICO (HTTPS COM WiFiClientSecure)
+// =====================================================
+enum StatusEnvio {
+  ENVIO_OK,
+  SEM_WIFI,
+  SERVIDOR_OFFLINE,
+  ERRO_API
+};
+
+
+StatusEnvio ultimoStatusEnvio = SEM_WIFI;
+
+
+bool enviarParaAPI(float voltage, double ntu) {
+  if (WiFi.status() != WL_CONNECTED) {
+    ultimoStatusEnvio = SEM_WIFI;
+    return false;
+  }
+
+
+  String urlDestino = String(serverUrl);
+  urlDestino.trim();
+
+
+  if (!urlDestino.startsWith("https://")) {
+    Serial.println("URL invalida: use apenas https://");
+    ultimoStatusEnvio = ERRO_API;
+    return false;
+  }
+
+
+  String payload =
+    "token=" + String(apiToken) +
+    "&voltage=" + String(voltage, 3) +
+    "&ntu=" + String(ntu, 2);
+
+
+  const uint16_t timeoutMs = 6000;
+
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(6);
+
+
+  HTTPClient http;
+  http.setTimeout(timeoutMs);
+  http.setConnectTimeout(4000);
+  http.setReuse(false);
+
+
+  if (!http.begin(client, urlDestino)) {
+    Serial.print("Falha ao iniciar conexao HTTPS para: ");
+    Serial.println(urlDestino);
+    http.end();
+    ultimoStatusEnvio = SERVIDOR_OFFLINE;
+    return false;
+  }
+
+
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  http.addHeader("Connection", "close");
+
+
+  Serial.print("Enviando POST HTTPS para ");
+  Serial.println(urlDestino);
+
+
+  int codigo = http.POST(payload);
+
+
+  if (codigo > 0) {
+    Serial.print("HTTP: ");
+    Serial.println(codigo);
+
+
+    String resposta = http.getString();
+    Serial.println(resposta);
+
+
+    http.end();
+
+
+    if (codigo >= 200 && codigo < 300) {
+      ultimoStatusEnvio = ENVIO_OK;
+      return true;
+    }
+
+
+    ultimoStatusEnvio = ERRO_API;
+    return false;
+  }
+
+
+  Serial.print("Falha HTTP: ");
+  Serial.println(http.errorToString(codigo));
+
+
+  http.end();
+  ultimoStatusEnvio = SERVIDOR_OFFLINE;
+  return false;
+}
+
+
+// =====================================================
+// 10. MEDICAO MANUAL E SINCRONIZACAO AUTOMATICA
+// =====================================================
+void realizarMedicao() {
+  lcd.clear();
+  escreverLinha(0, "REALIZANDO MEDICAO");
+  escreverLinha(1, "Lendo sensor ST-100");
+  escreverLinha(2, "Aguarde...");
+
+
+  realizarLeituraSensor();
+  salvarHistorico(tensaoAtual, ntuAtual);
+
+
+  Serial.println("-----------------------");
+  Serial.print("Tensao media: ");
+  Serial.println(tensaoAtual, 3);
+  Serial.print("NTU estimado: ");
+  Serial.println(ntuAtual, 2);
+
+
+  escreverLinha(1, "Enviando para API...");
+
+
+  bool enviado = false;
+  if (WiFi.status() == WL_CONNECTED && filaQtd == 0) {
+    enviado = enviarParaAPI(tensaoAtual, ntuAtual);
+  }
+
+
+  if (!enviado) {
+    enfileirarParaEnvio(tensaoAtual, ntuAtual);
+  }
+
+
+  Serial.print("Resultado do envio: ");
+  Serial.println(enviado ? "HTTP 2xx" : "SALVO NA FILA");
+  Serial.println("-----------------------");
+
+
+  telaAtual = TELA_RESULTADO;
+  mostrarResultado(enviado);
+}
+
+
+void processarFilaOffline() {
+  if (filaQtd == 0 || WiFi.status() != WL_CONNECTED) return;
+
+
+  // Pausa a sincronizacao por 5 segundos se voce estiver mexendo no joystick
+  if (millis() - ultimoCliqueMs < 5000) return;
+
+
+  if (millis() - ultimaTentativaSync < INTERVALO_SYNC_MS) return;
+
+
+  ultimaTentativaSync = millis();
+
+
+  String chave = "med_" + String(filaInicio);
+  MedicaoPendente pendente;
+  preferences.getBytes(chave.c_str(), &pendente, sizeof(MedicaoPendente));
+
+
+  Serial.print("Sincronizando item pendente [");
+  Serial.print(filaInicio);
+  Serial.println("]...");
+
+
+  if (telaAtual == TELA_INICIAL) {
+    escreverLinha(3, "Enviando pendente...");
+  }
+
+
+  if (enviarParaAPI(pendente.voltage, pendente.ntu)) {
+    filaInicio = (filaInicio + 1) % TAMANHO_HISTORICO;
+    filaQtd--;
+    salvarEstadoFila();
+
+
+    Serial.print("Sincronizado! Restantes: ");
+    Serial.println(filaQtd);
+  } else {
+    Serial.println("Falha no sync. Tentara novamente.");
+  }
+
+
+  if (telaAtual == TELA_INICIAL) mostrarTelaInicial();
+  else if (telaAtual == TELA_INFO) mostrarInformacoes();
+}
+
+
+// =====================================================
+// 11. MENU E NAVEGACAO
+// =====================================================
+void selecionarOpcao() {
+  switch (opcaoMenu) {
+    case 0:
+      realizarMedicao();
+      break;
+
+
+    case 1:
+      posicaoHistorico = 0;
+      telaAtual = TELA_HISTORICO;
+      mostrarHistorico();
+      break;
+
+
+    case 2:
+      telaAtual = TELA_WIFI;
+      mostrarWiFi();
+      break;
+
+
+    case 3:
+      telaAtual = TELA_INFO;
+      mostrarInformacoes();
+      break;
+  }
+}
+
+
+void processarJoystick() {
+  int botao = detectarClique();
+  if (botao == NENHUM) return;
+
+
+  ultimoCliqueMs = millis();
+
+
+  Serial.print("Botao: SW");
+  Serial.println(botao);
+
+
+  switch (telaAtual) {
+    case TELA_INICIAL:
+      if (botao == SW4 || botao == SW5) {
+        opcaoMenu = 0;
+        telaAtual = TELA_MENU;
+        mostrarMenu();
+      }
+      break;
+
+
+    case TELA_MENU:
+      if (botao == SW2) {
+        opcaoMenu = (opcaoMenu - 1 + TOTAL_OPCOES) % TOTAL_OPCOES;
+        mostrarMenu();
+      } else if (botao == SW3) {
+        opcaoMenu = (opcaoMenu + 1) % TOTAL_OPCOES;
+        mostrarMenu();
+      } else if (botao == SW4 || botao == SW5) {
+        selecionarOpcao();
+      } else if (botao == SW1) {
+        telaAtual = TELA_INICIAL;
+        mostrarTelaInicial();
+      }
+      break;
+
+
+    case TELA_RESULTADO:
+      if (botao == SW1) {
+        telaAtual = TELA_MENU;
+        mostrarMenu();
+      } else if (botao == SW4 || botao == SW5) {
+        telaAtual = TELA_INICIAL;
+        mostrarTelaInicial();
+      }
+      break;
+
+
+    case TELA_HISTORICO:
+      if (botao == SW2 && totalMedicoes > 0) {
+        if (posicaoHistorico < totalMedicoes - 1) posicaoHistorico++;
+        mostrarHistorico();
+      } else if (botao == SW3 && posicaoHistorico > 0) {
+        posicaoHistorico--;
+        mostrarHistorico();
+      } else if (botao == SW1) {
+        telaAtual = TELA_MENU;
+        mostrarMenu();
+      }
+      break;
+
+
+    case TELA_WIFI:
+      if (botao == SW4 || botao == SW5) {
+        conectarWiFi(60, true);
+        mostrarWiFi();
+      } else if (botao == SW1) {
+        telaAtual = TELA_MENU;
+        mostrarMenu();
+      }
+      break;
+
+
+    case TELA_INFO:
+      if (botao == SW1) {
+        telaAtual = TELA_MENU;
+        mostrarMenu();
+      }
+      break;
+  }
+}
+
+
+// =====================================================
+// 12. SETUP E LOOP
+// =====================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+
+  preferences.begin("turbidimetro", false);
+  carregarEstadoFila();
+
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(PINO_SENSOR, ADC_11db);
+  analogSetPinAttenuation(PINO_JOYSTICK, ADC_11db);
+  pinMode(PINO_SENSOR, INPUT);
+  pinMode(PINO_JOYSTICK, INPUT);
+
+
+  Wire.begin(SDA_LCD, SCL_LCD);
+  lcd.init();
+  lcd.backlight();
+
+
+  telaAtual = TELA_INICIAL;
+  mostrarTelaInicial();
+
+
+  Serial.println();
+  Serial.println("Sistema integrado iniciado.");
+  Serial.print("Medicoes pendentes recuperadas: ");
+  Serial.println(filaQtd);
+
+
+  conectarWiFi(60, false);
+
+
+  telaAtual = TELA_INICIAL;
+  mostrarTelaInicial();
+}
+
+
+void loop() {
+  processarJoystick();
+  processarFilaOffline();
+  delay(5);
+}
+
+
