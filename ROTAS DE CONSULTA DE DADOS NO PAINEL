@@ -1,0 +1,106 @@
+<?php
+
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path' => '/turbidimetro/',
+    'secure' => true,
+    'httponly' => true,
+    'samesite' => 'Lax'
+]);
+
+session_start();
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+if (!isset($_SESSION['id_login'])) {
+    http_response_code(401);
+    echo json_encode([
+        'erro' => 'Não autorizado'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+try {
+
+    require_once __DIR__ . '/conexao.php';
+
+    // Buscar as últimas 200 leituras
+    $sqlLeituras = "
+        SELECT
+            l.id_leitura,
+            l.data_hora,
+            l.valor_sensor,
+            l.turbidez_NTU
+        FROM `Leitura` l
+        ORDER BY l.data_hora DESC, l.id_leitura DESC
+        LIMIT 200
+    ";
+
+    $resultadoLeituras = mysqli->query(sqlLeituras);
+
+    $leituras = [];
+
+    while ($linha = $resultadoLeituras->fetch_assoc()) {
+        $leituras[] = $linha;
+    }
+
+    // Buscar dispositivos
+    $sqlDispositivos = "
+        SELECT
+            id_dispositivo,
+            nome,
+            status
+        FROM `Dispositivo`
+        ORDER BY id_dispositivo
+    ";
+
+    $resultadoDispositivos = mysqli->query(sqlDispositivos);
+
+    $dispositivos = [];
+
+    while ($linha = $resultadoDispositivos->fetch_assoc()) {
+        $dispositivos[] = $linha;
+    }
+
+    // Buscar alertas
+    $sqlAlertas = "
+        SELECT
+            id_alerta,
+            id_leitura,
+            tipo_alerta,
+            data_hora,
+            status_alerta
+        FROM `Alerta`
+        ORDER BY data_hora DESC, id_alerta DESC
+        LIMIT 20
+    ";
+
+    $resultadoAlertas = mysqli->query(sqlAlertas);
+
+    $alertas = [];
+
+    while ($linha = $resultadoAlertas->fetch_assoc()) {
+        $alertas[] = $linha;
+    }
+
+    // Enviar os dados ao painel
+    echo json_encode([
+        'leituras' => $leituras,
+        'dispositivos' => $dispositivos,
+        'alertas' => $alertas,
+        'atualizado_em' => date('c')
+    ], JSON_UNESCAPED_UNICODE);
+
+} catch (Throwable $e) {
+
+    error_log('Erro em dados.php: ' . $e->getMessage());
+
+    http_response_code(500);
+
+    echo json_encode([
+        'erro' => 'Erro ao consultar o banco de dados.'
+    ], JSON_UNESCAPED_UNICODE);
+}
+
+?>
