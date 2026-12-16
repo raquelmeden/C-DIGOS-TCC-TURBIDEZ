@@ -1,0 +1,148 @@
+Scripts em PHP que gerenciam a autenticação de usuários via requisição POST em formato JSON, a criação de sessão segura (httponly, samesite=Lax) e o encerramento da sessão ativa no servidor.
+
+<?php
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode([
+        'sucesso' => false,
+        'erro' => 'Método não permitido.'
+    ]);
+    exit;
+}
+
+// Configuração do cookie de sessão
+session_set_cookie_params([
+    'lifetime' => 0,
+    'path' => '/turbidimetro/',
+    'domain' => '',
+    'secure' => true,
+    'httponly' => true,
+    'samesite' => 'Lax'
+]);
+
+if (!session_start()) {
+    http_response_code(500);
+    echo json_encode([
+        'sucesso' => false,
+        'erro' => 'Não foi possível iniciar a sessão.'
+    ]);
+    exit;
+}
+
+$dados = json_decode(file_get_contents('php://input'), true);
+
+if (!is_array($dados)) {
+    http_response_code(400);
+    echo json_encode([
+        'sucesso' => false,
+        'erro' => 'Dados inválidos.'
+    ]);
+    exit;
+}
+
+usuarioDigitado=trim(dados['usuario'] ?? '');
+$senhaDigitada = $dados['senha'] ?? '';
+
+if ($usuarioDigitado === '' || $senhaDigitada === '') {
+    http_response_code(400);
+    echo json_encode([
+        'sucesso' => false,
+        'erro' => 'Preencha usuário e senha.'
+    ]);
+    exit;
+}
+
+try {
+    require_once __DIR__ . '/conexao.php';
+
+    $sql = "SELECT id_login, nome, usuario, senha
+            FROM `login`
+            WHERE usuario = ?
+            LIMIT 1";
+
+    $stmt = mysqli->prepare(sql);
+    $stmt->bind_param('s', $usuarioDigitado);
+    $stmt->execute();
+
+    $stmt->bind_result(
+        $idLogin,
+        $nome,
+        $usuarioBanco,
+        $senhaBanco
+    );
+
+    $encontrouUsuario = $stmt->fetch();
+    $stmt->close();
+
+    $senhaCorreta = $encontrouUsuario &&
+        hash_equals((string) $senhaBanco, $senhaDigitada);
+
+    if (!$senhaCorreta) {
+        http_response_code(401);
+        echo json_encode([
+            'sucesso' => false,
+            'erro' => 'Usuário e senha incorretos.'
+        ]);
+        exit;
+    }
+
+    session_regenerate_id(true);
+
+    $_SESSION['id_login'] = $idLogin;
+    $_SESSION['nome'] = $nome;
+
+    echo json_encode([
+        'sucesso' => true,
+        'nome' => $nome,
+        'mensagem' => 'Login realizado com sucesso!'
+    ], JSON_UNESCAPED_UNICODE);
+
+} catch (Throwable $e) {
+    error_log('Erro no login: ' . $e->getMessage());
+
+    http_response_code(500);
+
+    echo json_encode([
+        'sucesso' => false,
+        'erro' => 'Erro interno. Tente novamente.'
+    ]);
+}
+
+?>
+<?php
+session_start();
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    echo json_encode(['erro' => 'Método não permitido']);
+    exit;
+}
+
+$_SESSION = [];
+
+if (ini_get('session.use_cookies')) {
+    $params = session_get_cookie_params();
+
+    setcookie(
+        session_name(),
+        '',
+        time() - 42000,
+        $params['path'],
+        $params['domain'],
+        $params['secure'],
+        $params['httponly']
+    );
+}
+
+session_destroy();
+
+echo json_encode(['sucesso' => true]);
+?>
+
